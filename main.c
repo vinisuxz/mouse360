@@ -1,11 +1,10 @@
-// Teste 3: assume a interface de mouse (boot protocol) e le o movimento.
+// Assume a interface de mouse (boot protocol) e entrega a leitura ao jogo.
 // Enderecos e formatos do kernel 17559, documentados em Xbox360-Series-Controllers-Native.
 #include "xsdk/plugin.h"
 
 #define LISTA_DRIVERS 0x801A8048u // lista de drivers USB do kernel
 #define DPC_DO_USBD   0x801721D0u // DPC do proprio Usbd
 #define DRIVER_WGC    0x80172598u // driver do controle sem fio, usado como modelo
-#define MAX_AMOSTRAS  40
 
 typedef struct Driver {
 	struct Driver *flink, *blink;
@@ -63,11 +62,18 @@ static void *mouse_node;
 static volatile int saindo, ocupado;
 static long abriu_ctrl, abriu_entrada;
 
-// Para o log.
-static volatile uint32_t relatorios, amostras, erro, recusado;
-static uint8_t amostra[MAX_AMOSTRAS][8];
-static volatile int32_t soma_x, soma_y;
-static volatile uint8_t botoes;
+static volatile uint32_t erro, recusado;
+
+// Lido pelo jogo: ele procura as duas "magicas" na memoria do plugin.
+typedef struct {
+	uint32_t magica1, magica2;
+	volatile uint32_t versao, conectado;
+	volatile int32_t x, y, roda; // somas acumuladas
+	volatile uint32_t botoes;
+	volatile uint32_t apertos[3];
+} Mouse360;
+
+__attribute__((used, aligned(16))) static Mouse360 comp = { 0x4D4F5553u, 0x33363021u, 1 };
 
 // Tudo daqui ate ligar() roda no DPC do USB.
 
@@ -124,16 +130,14 @@ static long chegou(Transfer *t, long status)
 		erro = (uint32_t)status;
 		return 0;
 	}
-	botoes = buffer[0];
-	soma_x += (int8_t)buffer[1];
-	soma_y += (int8_t)buffer[2];
-	relatorios++;
-	if (amostras < MAX_AMOSTRAS) {
-		for (int i = 0; i < 8; i++)
-			amostra[amostras][i] = buffer[i];
-		__asm__ volatile("lwsync" ::: "memory");
-		amostras++;
-	}
+	const uint32_t agora = buffer[0] & 7;
+	for (int i = 0; i < 3; i++)
+		if ((agora & ~comp.botoes) >> i & 1)
+			comp.apertos[i]++;
+	comp.x += (int8_t)buffer[1];
+	comp.y += (int8_t)buffer[2];
+	comp.roda += (int8_t)buffer[3];
+	comp.botoes = agora;
 	pede_relatorio();
 	return 0;
 }
@@ -150,6 +154,7 @@ static void adiciona(void *node)
 {
 	mouse_node = node;
 	saindo = 0;
+	comp.conectado = 1;
 	usbd.add_done(node, 0);
 	abriu_ctrl = usbd.open_default(node, &ctrl);
 	abriu_entrada = usbd.open_ep(node, 3 /* interrupt */, ep_end, ep_max, ep_intervalo, &entrada);
@@ -203,6 +208,8 @@ static void remove_disp(void *node)
 		return;
 	}
 	saindo = 1;
+	comp.botoes = 0;
+	comp.conectado = 0;
 	if (abriu_entrada < 0) {
 		fechar_ctrl();
 		return;
@@ -276,12 +283,12 @@ void plugin_main(HANDLE module)
 	esperar_ms(15000);
 
 	if (registrar())
-		xsdk_plugin_log("Teste 3: pronto. Conecte o mouse agora.");
+		xsdk_plugin_log("mouse360: pronto. Conecte o mouse agora.");
 	else
-		xsdk_plugin_log("Teste 3: kernel diferente do esperado, nada foi alterado.");
+		xsdk_plugin_log("mouse360: kernel diferente do esperado, nada foi alterado.");
 
 	// Nunca retornar: o kernel aponta para o codigo deste plugin.
-	uint32_t gravadas = 0, ultimo = 0, erro_antes = 0, recusado_antes = 0;
+	uint32_t erro_antes = 0, recusado_antes = 0;
 	void *node_antes = 0;
 	for (;;) {
 		if (mouse_node != node_antes) {
@@ -291,16 +298,6 @@ void plugin_main(HANDLE module)
 					ep_end, ep_max, ep_intervalo, (unsigned)abriu_ctrl, (unsigned)abriu_entrada);
 			else
 				xsdk_plugin_log("Mouse removido.");
-		}
-		while (gravadas < amostras) {
-			const uint8_t *r = amostra[gravadas++];
-			xsdk_plugin_log("bytes %02x %02x %02x %02x %02x %02x %02x %02x",
-				r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-		}
-		if (relatorios != ultimo) {
-			ultimo = relatorios;
-			xsdk_plugin_log("total %u  x %d  y %d  botoes %u",
-				(unsigned)ultimo, (int)soma_x, (int)soma_y, botoes);
 		}
 		if (erro != erro_antes) {
 			erro_antes = erro;
