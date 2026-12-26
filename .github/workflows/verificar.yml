@@ -1,0 +1,19 @@
+name: Verificar XSDK
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Procurar suporte a plugin e USB
+        run: |
+          git clone --depth 1 https://github.com/xenosworks/xsdk.git
+          cd xsdk
+          echo “=== EXEMPLOS ===“
+          ls samples
+          echo “=== PLUGIN / DLL ===“
+          grep -rniIE “plugin|dll” . --exclude-dir=.git | head -n 80
+          echo “=== USB E NOTIFICACAO ===“
+          grep -rnIE “Usbd|XNotifyQueueUI” . --exclude-dir=.git | head -n 80
