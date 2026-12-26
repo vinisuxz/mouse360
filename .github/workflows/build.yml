@@ -36,7 +36,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd /opt/xsdk
-          PREFIX=$PREFIX WORK=/tmp/xsdk-work JOBS=$(nproc) bash tools/toolchain/build.sh
+          PREFIX=$PREFIX WORK=/tmp/xsdk-work JOBS=$(nproc) bash bash tools/toolchain/build.sh
 
       - name: Guardar toolchain
         if: steps.cache.outputs.cache-hit != 'true'
