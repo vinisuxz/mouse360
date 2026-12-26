@@ -1,19 +1,23 @@
-name: Verificar XSDK
+name: Pegar arquivos do XSDK
 on:
   workflow_dispatch:
   push:
 
 jobs:
-  verificar:
+  pegar:
     runs-on: ubuntu-latest
     steps:
-      - name: Procurar suporte a plugin e USB
-        run: |
-          git clone --depth 1 https://github.com/xenosworks/xsdk.git
-          cd xsdk
-          echo ----- PLUGIN E DLL -----
-          grep -rniI -e plugin -e dll . --exclude-dir=.git | head -n 80
-          echo ----- USB E NOTIFICACAO -----
-          grep -rnI -e Usbd -e XNotifyQueueUI . --exclude-dir=.git | head -n 80
-          echo ----- ARQUIVOS DO TEMPLATE -----
-          find samples/template samples/hello -type f
+      - name: Baixar XSDK
+        run: git clone --depth 1 https://github.com/xenosworks/xsdk.git
+
+      - name: Enviar arquivos
+        uses: actions/upload-artifact@v4
+        with:
+          name: xsdk-fontes
+          path: |
+            xsdk/docs
+            xsdk/include
+            xsdk/src
+            xsdk/plugins
+            xsdk/cmake
+            xsdk/tools
