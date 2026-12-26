@@ -1,0 +1,61 @@
+name: Plugin mouse360
+
+on:
+  workflow_dispatch:
+  push:
+
+env:
+  PREFIX: /opt/xsdk-gcc
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 180
+    steps:
+      - name: Dependencias
+        run: |
+          apt-get update
+          apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev \
+            libmpc-dev curl ca-certificates xz-utils patch python3 cmake ninja-build git zstd
+
+      - name: Baixar o plugin
+        uses: actions/checkout@v4
+
+      - name: Baixar XSDK
+        run: git clone --depth 1 https://github.com/xenosworks/xsdk.git /opt/xsdk
+
+      - name: Restaurar toolchain
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /opt/xsdk-gcc
+          key: xsdk-gcc-plugin-v1
+
+      - name: Compilar toolchain (demora, so na primeira vez)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cd /opt/xsdk
+          PREFIX=$PREFIX WORK=/tmp/xsdk-work JOBS=$(nproc) tools/toolchain/build.sh
+
+      - name: Guardar toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /opt/xsdk-gcc
+          key: xsdk-gcc-plugin-v1
+
+      - name: Compilar XSDK
+        run: make -C /opt/xsdk -j$(nproc) TOOLCHAIN=$PREFIX/bin/powerpc-xsdk-elf-
+
+      - name: Compilar plugin
+        run: |
+          cmake -S . -B out -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/opt/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=$PREFIX
+          cmake --build out
+
+      - name: Enviar o .xex
+        uses: actions/upload-artifact@v4
+        with:
+          name: mouse360
+          path: out/mouse360.xex
