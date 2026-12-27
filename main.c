@@ -1,4 +1,4 @@
-// Assume a interface de mouse (boot protocol) e entrega a leitura ao jogo.
+// Assume as interfaces USB de mouse e de teclado (boot protocol) e entrega a leitura ao jogo.
 // Enderecos e formatos do kernel 17559, documentados em Xbox360-Series-Controllers-Native.
 #include "xsdk/plugin.h"
 
@@ -48,22 +48,6 @@ static struct {
 	void (*remove_done)(void *node);                                            // 751
 } usbd;
 
-static Driver driver;
-static Dpc dpc;
-static Controle ctrl;
-static Transfer entrada, fecha_entrada, fecha_ctrl;
-static uint8_t buffer[64] __attribute__((aligned(128)));
-
-// Preenchido pelo combina() e usado pelo adiciona().
-static uint8_t ep_end, ep_intervalo, num_interface;
-static uint16_t ep_max;
-
-static void *mouse_node;
-static volatile int saindo, ocupado;
-static long abriu_ctrl, abriu_entrada;
-
-static volatile uint32_t erro, recusado;
-
 // Lido pelo jogo: ele procura as duas "magicas" na memoria do plugin.
 typedef struct {
 	uint32_t magica1, magica2;
@@ -73,63 +57,86 @@ typedef struct {
 	volatile uint32_t apertos[3];
 } Mouse360;
 
+// Fila de eventos do teclado: cada item e (uso HID) | (1 << 8 se apertou).
+// "escrita" conta quantos eventos ja foram escritos; o jogo le a partir do que viu.
+typedef struct {
+	uint32_t magica1, magica2;
+	volatile uint32_t versao, conectado, escrita;
+	volatile uint16_t fila[64];
+} Teclado360;
+
 __attribute__((used, aligned(16))) static Mouse360 comp = { 0x4D4F5553u, 0x33363021u, 1 };
+__attribute__((used, aligned(16))) static Teclado360 tec = { 0x4B455942u, 0x33363021u, 1 };
+
+enum { MOUSE = 0, TECLADO = 1, QTD = 2 };
+
+// Um dispositivo por tipo. O Driver e o primeiro campo.
+typedef struct {
+	Driver driver;
+	Controle ctrl;
+	Transfer entrada, fecha_entrada, fecha_ctrl;
+	uint8_t buffer[64] __attribute__((aligned(128)));
+	uint8_t anterior[8]; // ultimo relatorio do teclado
+	// Preenchido pelo combina() e usado pelo adiciona().
+	uint8_t ep_end, ep_intervalo, num_interface;
+	uint16_t ep_max;
+	void *node;
+	volatile int saindo, ocupado;
+	long abriu_ctrl, abriu_entrada;
+	volatile uint32_t erro, recusado;
+	uint8_t protocolo; // 2 = mouse, 1 = teclado
+} Disp;
+
+static Disp disp[QTD] __attribute__((aligned(128)));
+static Dpc dpc;
 
 // Tudo daqui ate ligar() roda no DPC do USB.
 
-static uint32_t combina(const uint8_t *ifd, const uint8_t *dev, Driver *self)
+static uint32_t combina(Disp *d, const uint8_t *ifd)
 {
-	(void)self; (void)dev;
-	if (!ifd || ocupado || ifd[5] != 3 || ifd[6] != 1 || ifd[7] != 2)
-		return 0; // so mouse
+	if (!ifd || d->ocupado || ifd[5] != 3 || ifd[6] != 1 || ifd[7] != d->protocolo)
+		return 0;
 
 	// Procura o endpoint de entrada logo depois do descritor da interface.
 	const uint8_t *p = ifd + ifd[0];
 	while (p - ifd < 64 && MmIsAddressValid(p + 7) && p[0] >= 2 && p[1] != 4) {
 		if (p[1] == 5 && (p[2] & 0x80) && (p[3] & 3) == 3) {
-			ep_end = p[2];
-			ep_max = (uint16_t)(p[4] | p[5] << 8);
-			ep_intervalo = p[6];
-			num_interface = ifd[2];
-			if (ep_max == 0 || ep_max > sizeof buffer)
+			d->ep_end = p[2];
+			d->ep_max = (uint16_t)(p[4] | p[5] << 8);
+			d->ep_intervalo = p[6];
+			d->num_interface = ifd[2];
+			if (d->ep_max == 0 || d->ep_max > sizeof d->buffer)
 				break;
-			ocupado = 1;
+			d->ocupado = 1;
 			return 1;
 		}
 		p += p[0];
 	}
-	recusado++;
+	d->recusado++;
 	return 0;
 }
 
-static void enfileira(Transfer *t, void *callback, void *buf, uint32_t tam)
+static void enfileira(Disp *d, Transfer *t, void *callback, void *buf, uint32_t tam)
 {
 	t->buffer = buf;
 	t->length = tam;
 	t->flags = 1;
 	t->callback = callback;
 	t->saved_endpoint = t->endpoint;
-	usbd.queue(mouse_node, t);
+	usbd.queue(d->node, t);
 }
 
-static long chegou(Transfer *t, long status);
-
-static void pede_relatorio(void)
+static void evento_tecla(uint32_t uso, uint32_t apertou)
 {
-	for (int i = 0; i < 8; i++)
-		buffer[i] = 0;
-	enfileira(&entrada, (void *)chegou, buffer, ep_max);
+	const uint32_t w = tec.escrita;
+	tec.fila[w & 63] = (uint16_t)(uso | (apertou << 8));
+	__asm__ volatile("lwsync" ::: "memory");
+	tec.escrita = w + 1;
 }
 
-static long chegou(Transfer *t, long status)
+static void trata_mouse(Disp *d)
 {
-	(void)t;
-	if (saindo)
-		return 0;
-	if (status < 0) {
-		erro = (uint32_t)status;
-		return 0;
-	}
+	const uint8_t *buffer = d->buffer;
 	const uint32_t agora = buffer[0] & 7;
 	for (int i = 0; i < 3; i++)
 		if ((agora & ~comp.botoes) >> i & 1)
@@ -138,97 +145,187 @@ static long chegou(Transfer *t, long status)
 	comp.y += (int8_t)buffer[2];
 	comp.roda += (int8_t)buffer[3];
 	comp.botoes = agora;
-	pede_relatorio();
+}
+
+static void trata_teclado(Disp *d)
+{
+	const uint8_t *novo = d->buffer;
+	uint8_t *velho = d->anterior;
+	if (novo[2] == 1)
+		return; // estouro de teclas (rollover): ignora o relatorio
+	// Teclas modificadoras: usos 0xE0..0xE7, um bit cada.
+	for (int i = 0; i < 8; i++) {
+		const uint32_t n = novo[0] >> i & 1, v = velho[0] >> i & 1;
+		if (n != v)
+			evento_tecla(0xE0u + (uint32_t)i, n);
+	}
+	for (int i = 2; i < 8; i++) {
+		const uint8_t k = novo[i];
+		if (k < 4)
+			continue;
+		int tinha = 0;
+		for (int j = 2; j < 8; j++)
+			tinha |= velho[j] == k;
+		if (!tinha)
+			evento_tecla(k, 1);
+	}
+	for (int i = 2; i < 8; i++) {
+		const uint8_t k = velho[i];
+		if (k < 4)
+			continue;
+		int tem = 0;
+		for (int j = 2; j < 8; j++)
+			tem |= novo[j] == k;
+		if (!tem)
+			evento_tecla(k, 0);
+	}
+	for (int i = 0; i < 8; i++)
+		velho[i] = novo[i];
+}
+
+
+// Os callbacks do kernel nao recebem contexto, entao cada dispositivo tem os seus,
+// gerados pela macro abaixo. Eles so chamam as funcoes comuns com o Disp certo.
+static void *cb_chegou[QTD], *cb_protocolo[QTD], *cb_fechou_entrada[QTD], *cb_fechou_ctrl[QTD];
+
+static void pede_relatorio(Disp *d)
+{
+	for (int i = 0; i < 8; i++)
+		d->buffer[i] = 0;
+	enfileira(d, &d->entrada, cb_chegou[d - disp], d->buffer, d->ep_max);
+}
+
+static long chegou(Disp *d, long status)
+{
+	if (d->saindo)
+		return 0;
+	if (status < 0) {
+		d->erro = (uint32_t)status;
+		return 0;
+	}
+	if (d->protocolo == 2)
+		trata_mouse(d);
+	else
+		trata_teclado(d);
+	pede_relatorio(d);
 	return 0;
 }
 
-static long protocolo_ok(Transfer *t, long status)
+static long protocolo_ok(Disp *d)
 {
-	(void)t; (void)status; // se o mouse recusar, lemos assim mesmo
-	if (!saindo)
-		pede_relatorio();
+	// se o dispositivo recusar, lemos assim mesmo
+	if (!d->saindo)
+		pede_relatorio(d);
 	return 0;
 }
 
-static void adiciona(void *node)
+static void adiciona(Disp *d, void *node)
 {
-	mouse_node = node;
-	saindo = 0;
-	comp.conectado = 1;
+	d->node = node;
+	d->saindo = 0;
+	if (d->protocolo == 2)
+		comp.conectado = 1;
+	else {
+		for (int i = 0; i < 8; i++)
+			d->anterior[i] = 0;
+		tec.conectado = 1;
+	}
 	usbd.add_done(node, 0);
-	abriu_ctrl = usbd.open_default(node, &ctrl);
-	abriu_entrada = usbd.open_ep(node, 3 /* interrupt */, ep_end, ep_max, ep_intervalo, &entrada);
-	if (abriu_ctrl < 0 || abriu_entrada < 0)
+	d->abriu_ctrl = usbd.open_default(node, &d->ctrl);
+	d->abriu_entrada = usbd.open_ep(node, 3 /* interrupt */, d->ep_end, d->ep_max, d->ep_intervalo, &d->entrada);
+	if (d->abriu_ctrl < 0 || d->abriu_entrada < 0)
 		return;
-	ctrl.request_type = 0x21;
-	ctrl.request = 0x0B; // SET_PROTOCOL, valor 0 = boot
-	ctrl.value = 0;
-	ctrl.index = (uint16_t)(num_interface << 8);
-	ctrl.length = 0;
-	enfileira(&ctrl.t, (void *)protocolo_ok, 0, 0);
+	d->ctrl.request_type = 0x21;
+	d->ctrl.request = 0x0B; // SET_PROTOCOL, valor 0 = boot
+	d->ctrl.value = 0;
+	d->ctrl.index = (uint16_t)(d->num_interface << 8);
+	d->ctrl.length = 0;
+	enfileira(d, &d->ctrl.t, cb_protocolo[d - disp], 0, 0);
 }
 
-static void terminou(void)
+static void terminou(Disp *d)
 {
-	void *node = mouse_node;
-	mouse_node = 0;
-	ocupado = 0;
+	void *node = d->node;
+	d->node = 0;
+	d->ocupado = 0;
 	usbd.remove_done(node);
 }
 
-static long fechou_ctrl(Transfer *t, long status)
+static long fechou_ctrl(Disp *d)
 {
-	(void)t; (void)status;
-	terminou();
+	terminou(d);
 	return 0;
 }
 
-static void fechar_ctrl(void)
+static void fechar_ctrl(Disp *d)
 {
-	if (abriu_ctrl < 0) {
-		terminou();
+	if (d->abriu_ctrl < 0) {
+		terminou(d);
 		return;
 	}
-	fecha_ctrl.saved_endpoint = ctrl.t.endpoint;
-	fecha_ctrl.callback = (void *)fechou_ctrl;
-	usbd.close_default(mouse_node, &fecha_ctrl);
+	d->fecha_ctrl.saved_endpoint = d->ctrl.t.endpoint;
+	d->fecha_ctrl.callback = cb_fechou_ctrl[d - disp];
+	usbd.close_default(d->node, &d->fecha_ctrl);
 }
 
-static long fechou_entrada(Transfer *t, long status)
+static long fechou_entrada(Disp *d)
 {
-	(void)t; (void)status;
-	fechar_ctrl();
+	fechar_ctrl(d);
 	return 0;
 }
 
-static void remove_disp(void *node)
+static void remove_disp(Disp *d, void *node)
 {
-	if (node != mouse_node) {
+	if (node != d->node) {
 		usbd.remove_done(node);
 		return;
 	}
-	saindo = 1;
-	comp.botoes = 0;
-	comp.conectado = 0;
-	if (abriu_entrada < 0) {
-		fechar_ctrl();
+	d->saindo = 1;
+	if (d->protocolo == 2) {
+		comp.botoes = 0;
+		comp.conectado = 0;
+	} else {
+		// solta tudo o que estava apertado
+		for (int i = 0; i < 8; i++)
+			d->anterior[i] = 0;
+		tec.conectado = 0;
+		evento_tecla(0, 0); // uso 0: o jogo trata como "soltar tudo"
+	}
+	if (d->abriu_entrada < 0) {
+		fechar_ctrl(d);
 		return;
 	}
-	fecha_entrada.saved_endpoint = entrada.endpoint;
-	fecha_entrada.callback = (void *)fechou_entrada;
-	usbd.close_ep(node, &fecha_entrada);
+	d->fecha_entrada.saved_endpoint = d->entrada.endpoint;
+	d->fecha_entrada.callback = cb_fechou_entrada[d - disp];
+	usbd.close_ep(node, &d->fecha_entrada);
 }
+
+#define FUNCOES(i) \
+	static uint32_t combina_##i(const uint8_t *ifd, const uint8_t *dev, Driver *self) \
+	{ (void)dev; (void)self; return combina(&disp[i], ifd); } \
+	static void adiciona_##i(void *node) { adiciona(&disp[i], node); } \
+	static void remove_##i(void *node) { remove_disp(&disp[i], node); } \
+	static long chegou_##i(Transfer *t, long status) { (void)t; return chegou(&disp[i], status); } \
+	static long protocolo_##i(Transfer *t, long status) { (void)t; (void)status; return protocolo_ok(&disp[i]); } \
+	static long fechou_entrada_##i(Transfer *t, long status) { (void)t; (void)status; return fechou_entrada(&disp[i]); } \
+	static long fechou_ctrl_##i(Transfer *t, long status) { (void)t; (void)status; return fechou_ctrl(&disp[i]); }
+
+FUNCOES(0)
+FUNCOES(1)
 
 // Roda no processador do USB, para ninguem mexer na lista ao mesmo tempo.
 static void ligar(void *d, void *ctx, void *a1, void *a2)
 {
 	(void)d; (void)ctx; (void)a1; (void)a2;
 	Driver *inicio = (Driver *)LISTA_DRIVERS;
-	driver.flink = inicio->flink;
-	driver.blink = inicio;
-	__asm__ volatile("lwsync" ::: "memory");
-	inicio->flink->blink = &driver;
-	inicio->flink = &driver;
+	for (int i = 0; i < QTD; i++) {
+		Driver *novo = &disp[i].driver;
+		novo->flink = inicio->flink;
+		novo->blink = inicio;
+		__asm__ volatile("lwsync" ::: "memory");
+		inicio->flink->blink = novo;
+		inicio->flink = novo;
+	}
 }
 
 static uint32_t ler32(uint32_t endereco) { return *(volatile uint32_t *)endereco; }
@@ -265,10 +362,22 @@ static int registrar(void)
 			return 0;
 	}
 
-	driver.flags = ler32(DRIVER_WGC + 0x08);
-	driver.add_device = adiciona;
-	driver.remove_device = remove_disp;
-	driver.match = combina;
+	disp[MOUSE].protocolo = 2;
+	disp[TECLADO].protocolo = 1;
+	cb_chegou[0] = (void *)chegou_0;           cb_chegou[1] = (void *)chegou_1;
+	cb_protocolo[0] = (void *)protocolo_0;     cb_protocolo[1] = (void *)protocolo_1;
+	cb_fechou_entrada[0] = (void *)fechou_entrada_0; cb_fechou_entrada[1] = (void *)fechou_entrada_1;
+	cb_fechou_ctrl[0] = (void *)fechou_ctrl_0; cb_fechou_ctrl[1] = (void *)fechou_ctrl_1;
+
+	void (*adds[QTD])(void *) = { adiciona_0, adiciona_1 };
+	void (*rems[QTD])(void *) = { remove_0, remove_1 };
+	uint32_t (*matchs[QTD])(const uint8_t *, const uint8_t *, Driver *) = { combina_0, combina_1 };
+	for (int i = 0; i < QTD; i++) {
+		disp[i].driver.flags = ler32(DRIVER_WGC + 0x08);
+		disp[i].driver.add_device = adds[i];
+		disp[i].driver.remove_device = rems[i];
+		disp[i].driver.match = matchs[i];
+	}
 
 	((void (*)(Dpc *, void *, void *))iniciar)(&dpc, (void *)ligar, 0);
 	dpc.target_processor = *(volatile uint8_t *)(DPC_DO_USBD + 3);
@@ -283,29 +392,33 @@ void plugin_main(HANDLE module)
 	esperar_ms(15000);
 
 	if (registrar())
-		xsdk_plugin_log("mouse360: pronto. Conecte o mouse agora.");
+		xsdk_plugin_log("mouse360: pronto (mouse e teclado). Conecte-os agora.");
 	else
 		xsdk_plugin_log("mouse360: kernel diferente do esperado, nada foi alterado.");
 
 	// Nunca retornar: o kernel aponta para o codigo deste plugin.
-	uint32_t erro_antes = 0, recusado_antes = 0;
-	void *node_antes = 0;
+	uint32_t erro_antes[QTD] = {0}, recusado_antes[QTD] = {0};
+	void *node_antes[QTD] = {0};
+	static const char *nome[QTD] = { "Mouse", "Teclado" };
 	for (;;) {
-		if (mouse_node != node_antes) {
-			node_antes = mouse_node;
-			if (node_antes)
-				xsdk_plugin_log("Mouse assumido: ep %02x max %u intervalo %u abriu %08x %08x",
-					ep_end, ep_max, ep_intervalo, (unsigned)abriu_ctrl, (unsigned)abriu_entrada);
-			else
-				xsdk_plugin_log("Mouse removido.");
-		}
-		if (erro != erro_antes) {
-			erro_antes = erro;
-			xsdk_plugin_log("Erro na leitura: %08x", (unsigned)erro_antes);
-		}
-		if (recusado != recusado_antes) {
-			recusado_antes = recusado;
-			xsdk_plugin_log("Mouse visto, mas endpoint nao encontrado.");
+		for (int i = 0; i < QTD; i++) {
+			Disp *d = &disp[i];
+			if (d->node != node_antes[i]) {
+				node_antes[i] = d->node;
+				if (node_antes[i])
+					xsdk_plugin_log("%s assumido: ep %02x max %u intervalo %u abriu %08x %08x", nome[i],
+						d->ep_end, d->ep_max, d->ep_intervalo, (unsigned)d->abriu_ctrl, (unsigned)d->abriu_entrada);
+				else
+					xsdk_plugin_log("%s removido.", nome[i]);
+			}
+			if (d->erro != erro_antes[i]) {
+				erro_antes[i] = d->erro;
+				xsdk_plugin_log("%s: erro na leitura: %08x", nome[i], (unsigned)erro_antes[i]);
+			}
+			if (d->recusado != recusado_antes[i]) {
+				recusado_antes[i] = d->recusado;
+				xsdk_plugin_log("%s visto, mas endpoint nao encontrado.", nome[i]);
+			}
 		}
 		esperar_ms(1000);
 	}
